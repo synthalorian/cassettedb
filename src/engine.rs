@@ -236,7 +236,7 @@ impl CassetteEngine {
         let payload = serde_json::to_vec(&self.docs)?;
         let pages_needed = payload.len().div_ceil(crate::storage::PAGE_SIZE);
 
-        while (self.storage.header().num_pages as usize) < pages_needed + 1 {
+        while (self.storage.header().num_pages as usize) < pages_needed + 2 {
             self.storage.allocate_page()?;
         }
 
@@ -249,8 +249,8 @@ impl CassetteEngine {
         let mut trailer = vec![0u8; crate::storage::PAGE_SIZE];
         let len_bytes = payload.len().to_le_bytes();
         trailer[..len_bytes.len()].copy_from_slice(&len_bytes);
-        self.storage
-            .write_page((pages_needed + 1) as u32, &trailer)?;
+        let trailer_page = self.storage.header().num_pages - 1;
+        self.storage.write_page(trailer_page, &trailer)?;
 
         self.wal.reset()?;
 
@@ -360,6 +360,35 @@ mod tests {
         let q2 = Query::parse("search(\"alice\")").unwrap();
         let res2 = engine.query(&q2);
         assert_eq!(res2.count, 1);
+    }
+
+    #[test]
+    fn test_compact_reopen_after_growth_and_shrink() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("test.cassette");
+        let mut engine = CassetteEngine::open(&db_path).unwrap();
+
+        let large_id = engine
+            .insert(Document::new(
+                json!({"value": "x".repeat(crate::storage::PAGE_SIZE + 100)}),
+            ))
+            .unwrap();
+        engine.compact().unwrap();
+        drop(engine);
+
+        let mut engine = CassetteEngine::open(&db_path).unwrap();
+        assert!(engine.get(&large_id).is_some());
+        engine.delete(&large_id).unwrap();
+        let small_id = engine
+            .insert(Document::new(json!({"value": "small"})))
+            .unwrap();
+        engine.compact().unwrap();
+        drop(engine);
+
+        let engine = CassetteEngine::open(&db_path).unwrap();
+        assert_eq!(engine.doc_count(), 1);
+        assert!(engine.get(&large_id).is_none());
+        assert_eq!(engine.get(&small_id).unwrap().data["value"], "small");
     }
 
     #[test]
