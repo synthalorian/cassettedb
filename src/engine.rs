@@ -71,12 +71,19 @@ impl CassetteEngine {
                 let len =
                     usize::from_le_bytes([tp[0], tp[1], tp[2], tp[3], tp[4], tp[5], tp[6], tp[7]]);
                 if len > 0 {
+                    let data_pages = storage.header().num_pages.saturating_sub(2) as usize;
+                    if len > data_pages.saturating_mul(crate::storage::PAGE_SIZE) {
+                        return Err(crate::error::CassetteError::Corrupt(
+                            "Invalid storage payload length".into(),
+                        ));
+                    }
                     let pages_needed = len.div_ceil(crate::storage::PAGE_SIZE);
-                    let mut payload = Vec::with_capacity(len);
+                    let mut payload = Vec::new();
                     for i in 1..=pages_needed {
-                        if let Ok(page) = storage.read_page(i as u32) {
-                            payload.extend_from_slice(&page);
-                        }
+                        let page = storage.read_page(i as u32).map_err(|_| {
+                            crate::error::CassetteError::Corrupt("Missing storage data page".into())
+                        })?;
+                        payload.extend_from_slice(&page);
                     }
                     payload.truncate(len);
                     if let Ok(loaded) =
@@ -389,6 +396,24 @@ mod tests {
         assert_eq!(engine.doc_count(), 1);
         assert!(engine.get(&large_id).is_none());
         assert_eq!(engine.get(&small_id).unwrap().data["value"], "small");
+    }
+
+    #[test]
+    fn test_reopen_rejects_impossible_storage_length() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("test.cassette");
+        let mut storage = Storage::open(&db_path).unwrap();
+        storage.allocate_page().unwrap();
+        let mut trailer = vec![0u8; crate::storage::PAGE_SIZE];
+        let len = usize::MAX.to_le_bytes();
+        trailer[..len.len()].copy_from_slice(&len);
+        storage.write_page(1, &trailer).unwrap();
+        drop(storage);
+
+        assert!(matches!(
+            CassetteEngine::open(&db_path),
+            Err(crate::error::CassetteError::Corrupt(_))
+        ));
     }
 
     #[test]
