@@ -415,18 +415,12 @@ impl RaftNode {
         v.leader_id = Some(req.leader_id.clone());
 
         // Check log consistency at prev_log_index.
-        let prev_entry = if req.prev_log_index == 0 {
-            Some(&LogEntry {
-                index: 0,
-                term: 0,
-                command: ClusterCommand::NoOp,
-            })
+        let log_consistent = if req.prev_log_index == 0 {
+            req.prev_log_term == 0
         } else {
             p.entry(req.prev_log_index)
+                .is_some_and(|entry| entry.term == req.prev_log_term)
         };
-
-        let log_consistent =
-            prev_entry.map(|e| e.term).unwrap_or(req.prev_log_term) == req.prev_log_term;
 
         if !log_consistent {
             return AppendEntriesResponse {
@@ -845,9 +839,7 @@ mod tests {
             leader_commit: 0,
         };
         let res = node.handle_append_entries(req);
-        // Empty/missing previous entry is treated as consistent by this implementation.
-        // This tests the code path where prev_entry is None.
-        assert!(res.success);
+        assert!(!res.success);
     }
 
     #[test]
