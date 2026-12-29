@@ -233,8 +233,8 @@ impl Query {
             ParseError {
                 message: format!("Unable to parse query: '{}'", input),
                 position: Some(0),
-                context: if input.len() > 40 {
-                    format!("{}...", &input[..40])
+                context: if let Some((end, _)) = input.char_indices().nth(40) {
+                    format!("{}...", &input[..end])
                 } else {
                     input.to_string()
                 },
@@ -410,6 +410,15 @@ mod tests {
             "Expected 'Expected numeric value' in: {}",
             err
         );
+    }
+
+    #[test]
+    fn test_parse_error_handles_multibyte_input() {
+        let input = "éa".repeat(20);
+
+        let err = Query::parse(&input).unwrap_err().to_string();
+
+        assert!(err.contains("Unable to parse query"));
     }
 
     #[test]
