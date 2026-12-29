@@ -126,9 +126,15 @@ impl CassetteEngine {
         let offset = self.wal.append_record(WalOp::Insert, &doc.id, &payload)?;
         self.wal.commit_record(offset)?;
 
+        let old = self.docs.get(&doc.id).cloned();
+        if let Some(ref old_doc) = old {
+            self.index.remove_document(&doc.id, &old_doc.data);
+        }
         self.index.index_document(&doc.id, &doc.data);
         self.docs.insert(doc.id.clone(), doc.clone());
-        self.storage.increment_doc_count(1)?;
+        if old.is_none() {
+            self.storage.increment_doc_count(1)?;
+        }
 
         // Publish to change feed if enabled.
         if let Some(ref mut feed) = self.change_feed {
@@ -138,6 +144,9 @@ impl CassetteEngine {
         // Index in Tantivy if enabled.
         #[cfg(feature = "tantivy-search")]
         if let Some(ref tantivy) = self.tantivy {
+            if old.is_some() {
+                tantivy.remove_document(&doc.id)?;
+            }
             tantivy.index_document(&doc)?;
         }
 
@@ -307,6 +316,25 @@ mod tests {
 
         engine.delete(&id).unwrap();
         assert_eq!(engine.doc_count(), 0);
+    }
+
+    #[test]
+    fn test_insert_same_id_replaces_search_index() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("test.cassette");
+        let mut engine = CassetteEngine::open(&db_path).unwrap();
+
+        let mut first = Document::new(json!({"title": "alpha"}));
+        first.id = "shared".to_string();
+        engine.insert(first).unwrap();
+
+        let mut second = Document::new(json!({"title": "beta"}));
+        second.id = "shared".to_string();
+        engine.insert(second).unwrap();
+
+        assert_eq!(engine.doc_count(), 1);
+        assert!(engine.search("alpha").is_empty());
+        assert_eq!(engine.search("beta").len(), 1);
     }
 
     #[test]
