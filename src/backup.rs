@@ -8,7 +8,7 @@ use crate::error::{CassetteError, Result};
 use chrono::Utc;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Metadata for a snapshot.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -94,6 +94,7 @@ pub fn list_snapshots(snapshot_dir: &Path) -> Result<Vec<SnapshotMeta>> {
 
 /// Restore a database from a snapshot.
 pub fn restore_snapshot(snapshot_dir: &Path, snapshot_id: &str, db_path: &Path) -> Result<()> {
+    validate_snapshot_id(snapshot_id)?;
     let snap_db_path = snapshot_dir.join(format!("{}.cassette", snapshot_id));
     let snap_wal_path = snapshot_dir.join(format!("{}.cassette.wal", snapshot_id));
 
@@ -121,6 +122,7 @@ pub fn restore_snapshot(snapshot_dir: &Path, snapshot_id: &str, db_path: &Path) 
 
 /// Delete a snapshot.
 pub fn delete_snapshot(snapshot_dir: &Path, snapshot_id: &str) -> Result<()> {
+    validate_snapshot_id(snapshot_id)?;
     let paths = [
         snapshot_dir.join(format!("{}.cassette", snapshot_id)),
         snapshot_dir.join(format!("{}.cassette.wal", snapshot_id)),
@@ -133,6 +135,16 @@ pub fn delete_snapshot(snapshot_dir: &Path, snapshot_id: &str) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_snapshot_id(snapshot_id: &str) -> Result<()> {
+    let mut components = Path::new(snapshot_id).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(CassetteError::Backup(format!(
+            "Invalid snapshot ID: {snapshot_id}"
+        )));
+    }
     Ok(())
 }
 
@@ -194,5 +206,33 @@ mod tests {
         delete_snapshot(&snapshot_dir, &meta.id).unwrap();
         let snapshots = list_snapshots(&snapshot_dir).unwrap();
         assert!(snapshots.is_empty());
+    }
+
+    #[test]
+    fn test_restore_rejects_snapshot_id_outside_snapshot_dir() {
+        let dir = TempDir::new().unwrap();
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir(&snapshot_dir).unwrap();
+        fs::write(dir.path().join("outside.cassette"), b"outside").unwrap();
+        let db_path = dir.path().join("restored.cassette");
+
+        let result = restore_snapshot(&snapshot_dir, "../outside", &db_path);
+
+        assert!(matches!(result, Err(CassetteError::Backup(_))));
+        assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn test_delete_rejects_snapshot_id_outside_snapshot_dir() {
+        let dir = TempDir::new().unwrap();
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir(&snapshot_dir).unwrap();
+        let outside_path = dir.path().join("outside.cassette");
+        fs::write(&outside_path, b"outside").unwrap();
+
+        let result = delete_snapshot(&snapshot_dir, "../outside");
+
+        assert!(matches!(result, Err(CassetteError::Backup(_))));
+        assert_eq!(fs::read(&outside_path).unwrap(), b"outside");
     }
 }
