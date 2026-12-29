@@ -168,10 +168,17 @@ impl ClusterNode {
     /// Join an existing cluster by loading its configuration and registering.
     pub fn join_cluster(
         local_id: NodeId,
-        _address: String,
+        address: String,
         config_dir: &Path,
-        cluster_config: ClusterConfig,
+        mut cluster_config: ClusterConfig,
     ) -> Result<Arc<Self>> {
+        cluster_config.add_node(NodeInfo {
+            id: local_id.clone(),
+            address,
+            role: NodeRole::Secondary,
+            last_seen: chrono::Utc::now().timestamp(),
+        });
+        cluster_config.save(config_dir)?;
         let mut peers: Vec<NodeId> = cluster_config
             .nodes
             .iter()
@@ -596,6 +603,34 @@ mod tests {
 
         let loaded = ClusterNode::load("node-a".to_string(), dir.path()).unwrap();
         assert_eq!(loaded.config().cluster_id, "test-cluster");
+    }
+
+    #[test]
+    fn test_join_registers_and_persists_local_node() {
+        let dir = TempDir::new().unwrap();
+        let config = ClusterConfig::new(
+            "c",
+            NodeInfo {
+                id: "a".to_string(),
+                address: "127.0.0.1:1".to_string(),
+                role: NodeRole::Primary,
+                last_seen: 0,
+            },
+        );
+
+        let node = ClusterNode::join_cluster(
+            "b".to_string(),
+            "127.0.0.1:2".to_string(),
+            dir.path(),
+            config,
+        )
+        .unwrap();
+
+        let local = node.config().find_node(&"b".to_string()).cloned().unwrap();
+        assert_eq!(local.address, "127.0.0.1:2");
+        assert_eq!(local.role, NodeRole::Secondary);
+        let loaded = ClusterNode::load("b".to_string(), dir.path()).unwrap();
+        assert!(loaded.config().find_node(&"b".to_string()).is_some());
     }
 
     #[test]
