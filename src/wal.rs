@@ -191,7 +191,12 @@ impl Wal {
                 return Err(e.into());
             }
 
-            let _checksum = reader.read_u32::<LittleEndian>()?;
+            let checksum = reader.read_u32::<LittleEndian>()?;
+            let mut hasher = Crc32::new();
+            hasher.update(&payload);
+            if hasher.finalize() != checksum {
+                return Err(CassetteError::Wal("Checksum mismatch".into()));
+            }
 
             let _commit_flag = reader.read_u8()?;
 
@@ -304,10 +309,15 @@ impl<R: Read> Iterator for WalIter<R> {
             return Some(Err(e.into()));
         }
 
-        let _checksum = match self.reader.read_u32::<LittleEndian>() {
+        let checksum = match self.reader.read_u32::<LittleEndian>() {
             Ok(v) => v,
             Err(e) => return Some(Err(e.into())),
         };
+        let mut hasher = Crc32::new();
+        hasher.update(&payload);
+        if hasher.finalize() != checksum {
+            return Some(Err(CassetteError::Wal("Checksum mismatch".into())));
+        }
 
         let commit_flag = match self.reader.read_u8() {
             Ok(v) => v,
@@ -335,5 +345,51 @@ impl<R: Read> Iterator for WalIter<R> {
             doc_id,
             payload,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn overwrite_first_payload_byte(wal: &mut Wal, offset: u64, doc_id: &str) {
+        let payload_offset = offset + 1 + 4 + doc_id.len() as u64 + 4;
+        wal.file.seek(SeekFrom::Start(payload_offset)).unwrap();
+        wal.file.write_all(&[b'X']).unwrap();
+        wal.file.flush().unwrap();
+    }
+
+    #[test]
+    fn committed_records_validate_checksum() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.wal");
+        let mut wal = Wal::open(&path).unwrap();
+        let offset = wal.append_record(WalOp::Insert, "doc", b"payload").unwrap();
+        wal.commit_record(offset).unwrap();
+        overwrite_first_payload_byte(&mut wal, offset, "doc");
+
+        let mut records = wal.iter_committed().unwrap();
+        assert!(matches!(records.next(), Some(Err(CassetteError::Wal(_)))));
+    }
+
+    #[test]
+    fn replay_validates_checksum() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.wal");
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(&WalEntry::Begin { tx_id: 1 }).unwrap();
+        let entry = WalEntry::Insert {
+            tx_id: 1,
+            collection: "docs".to_string(),
+            doc: json!({"id": "doc"}),
+        };
+        let payload = serde_json::to_vec(&entry).unwrap();
+        let offset = wal.append_record(WalOp::TxEntry, "tx", &payload).unwrap();
+        overwrite_first_payload_byte(&mut wal, offset, "tx");
+        wal.append(&WalEntry::Commit { tx_id: 1 }).unwrap();
+
+        assert!(matches!(wal.replay(|_| Ok(())), Err(CassetteError::Wal(_))));
     }
 }
