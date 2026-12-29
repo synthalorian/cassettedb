@@ -299,6 +299,11 @@ impl TwoPhaseCoordinator {
         }
 
         for resp in responses {
+            if resp.tx_id != tx_id {
+                return Err(CassetteError::DistTx(
+                    "prepare response transaction ID mismatch".to_string(),
+                ));
+            }
             tx.record_vote(&resp.node_id, resp.vote)?;
         }
 
@@ -434,6 +439,24 @@ mod tests {
 
         coord.commit("tx-1").unwrap();
         assert_eq!(coord.recover("tx-1"), Some(TxPhase::Committed));
+    }
+
+    #[test]
+    fn test_prepare_rejects_response_for_another_transaction() {
+        let coord = TwoPhaseCoordinator::new("coord".to_string());
+        coord.begin("tx-1", vec!["p1".to_string()]);
+        let responses = vec![PrepareResponse {
+            tx_id: "tx-2".to_string(),
+            node_id: "p1".to_string(),
+            vote: ParticipantVote::Yes,
+        }];
+
+        let result = coord.prepare("tx-1", responses);
+
+        assert!(matches!(result, Err(CassetteError::DistTx(_))));
+        let tx = coord.log().get("tx-1").unwrap();
+        assert_eq!(tx.phase, TxPhase::Voting);
+        assert_eq!(tx.participants[0].vote, None);
     }
 
     #[test]
