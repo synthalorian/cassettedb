@@ -7,6 +7,7 @@
 use crate::error::{CassetteError, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use crc32fast::Hasher as Crc32;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -169,8 +170,7 @@ impl Wal {
         self.file.seek(SeekFrom::Start(6))?; // after header
         let mut reader = BufReader::new(&self.file);
 
-        let mut current_tx: Option<u64> = None;
-        let mut pending: Vec<WalEntry> = Vec::new();
+        let mut pending: HashMap<u64, Vec<WalEntry>> = HashMap::new();
 
         loop {
             let op = match reader.read_u8() {
@@ -207,28 +207,23 @@ impl Wal {
                 };
                 match &entry {
                     WalEntry::Begin { tx_id } => {
-                        current_tx = Some(*tx_id);
-                        pending.clear();
+                        pending.insert(*tx_id, Vec::new());
                     }
                     WalEntry::Commit { tx_id } => {
-                        if current_tx == Some(*tx_id) {
-                            for e in &pending {
+                        if let Some(entries) = pending.remove(tx_id) {
+                            for e in &entries {
                                 f(e)?;
                             }
                         }
-                        current_tx = None;
-                        pending.clear();
                     }
                     WalEntry::Abort { tx_id } => {
-                        if current_tx == Some(*tx_id) {
-                            // discard pending
-                        }
-                        current_tx = None;
-                        pending.clear();
+                        pending.remove(tx_id);
                     }
-                    _ => {
-                        if current_tx.is_some() {
-                            pending.push(entry.clone());
+                    WalEntry::Insert { tx_id, .. }
+                    | WalEntry::Update { tx_id, .. }
+                    | WalEntry::Delete { tx_id, .. } => {
+                        if let Some(entries) = pending.get_mut(tx_id) {
+                            entries.push(entry.clone());
                         } else {
                             f(&entry)?;
                         }
@@ -372,6 +367,39 @@ mod tests {
 
         let mut records = wal.iter_committed().unwrap();
         assert!(matches!(records.next(), Some(Err(CassetteError::Wal(_)))));
+    }
+
+    #[test]
+    fn replay_preserves_interleaved_transactions() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.wal");
+        let mut wal = Wal::open(&path).unwrap();
+        let first = wal.begin().unwrap();
+        wal.append(&WalEntry::Insert {
+            tx_id: first,
+            collection: "docs".to_string(),
+            doc: json!({"id": "first"}),
+        })
+        .unwrap();
+        let second = wal.begin().unwrap();
+        wal.append(&WalEntry::Insert {
+            tx_id: second,
+            collection: "docs".to_string(),
+            doc: json!({"id": "second"}),
+        })
+        .unwrap();
+        wal.commit(first).unwrap();
+        wal.commit(second).unwrap();
+
+        let mut replayed = Vec::new();
+        wal.replay(|entry| {
+            if let WalEntry::Insert { tx_id, .. } = entry {
+                replayed.push(*tx_id);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(replayed, vec![first, second]);
     }
 
     #[test]
